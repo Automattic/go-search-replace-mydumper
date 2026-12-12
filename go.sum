@@ -1,6 +1,6 @@
 github.com/Automattic/go-search-replace v0.0.0-20250619025147-865525ecd0df h1:fTWM88EquHd24aZqY2Fa9/Z/ZyZC79H3pGJ+Vv0S714=
 github.com/Automattic/go-search-replace v0.0.0-20250619025147-865525ecd0df/go.mod h1:R1pI9mw8IOlBhnCtqv6ACeevzNwhBMxZyPFXTWJfdqg=
-github.com/klauspost/compress v1.17.11 h1:In6xLpyWOi1+C7tXUUWv2ot1QvBjxevKAaI6IXrJmUc=
-github.com/klauspost/compress v1.17.11/go.mod h1:pMDklpSncoRMuLFrf1W9Ss9KT+0rH90U12bZKk7uwG0=
+github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
+github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/klauspost/pgzip v1.2.6 h1:8RXeL5crjEUFnR2/Sn6GJNWtSQ3Dk8pq4CL3jvdDyjU=
 github.com/klauspost/pgzip v1.2.6/go.mod h1:Ch1tH69qFZu15pkjo5kYi6mth2Zzwzt50oCQKQE9RUs=
