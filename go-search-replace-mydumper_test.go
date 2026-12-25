@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Automattic/go-search-replace/searchreplace"
 )
@@ -271,6 +274,164 @@ func listOutputFiles(t *testing.T, outputDir string) []string {
 	}
 
 	return names
+}
+
+func TestValidSectionName(t *testing.T) {
+	tests := []struct {
+		label string
+		name  string
+		want  bool
+	}{
+		{label: "empty"},
+		{label: "dot", name: "."},
+		{label: "dot dot", name: ".."},
+		{label: "forward slash", name: "dir/file.sql"},
+		{label: "backslash", name: `dir\file.sql`},
+		{label: "NUL", name: "name\x00.sql"},
+		{label: "leading dot", name: ".metadata", want: true},
+		{label: "consecutive dots", name: "db..table.00000.sql", want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.label, func(t *testing.T) {
+			if got := validSectionName(tc.name); got != tc.want {
+				t.Fatalf("validSectionName(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitStreamRejectsDotSectionName(t *testing.T) {
+	useTestSizes(t)
+
+	outputDir := t.TempDir()
+	err := splitStream(strings.NewReader("-- . 0\n"), outputDir, nil)
+	if err == nil || err.Error() != `invalid section name "."` {
+		t.Errorf("splitStream() error = %v, want invalid section name", err)
+	}
+	if got := listOutputFiles(t, outputDir); len(got) != 0 {
+		t.Errorf("output files = %v, want none", got)
+	}
+}
+
+func TestSplitStreamRejectsInvalidSectionSizesWithoutOutput(t *testing.T) {
+	useTestSizes(t)
+
+	tests := []struct {
+		name       string
+		size       string
+		wantErr    error
+		wantDetail string
+	}{
+		{name: "numeric suffix", size: "12bytes", wantErr: strconv.ErrSyntax},
+		{name: "nondecimal base", size: "0x10", wantErr: strconv.ErrSyntax},
+		{name: "uint64 overflow", size: "18446744073709551616", wantErr: strconv.ErrRange},
+		{name: "extra field", size: "12 extra", wantDetail: "unexpected extra fields"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outputDir := t.TempDir()
+			stream := "-- db.table.00000.sql " + tc.size + "\nSELECT 1;\n"
+			err := splitStream(strings.NewReader(stream), outputDir, nil)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("splitStream() error = %v, want %v", err, tc.wantErr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantDetail) {
+				t.Errorf("splitStream() error = %v, want %q", err, tc.wantDetail)
+			}
+			if got := listOutputFiles(t, outputDir); len(got) != 0 {
+				t.Errorf("output files = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestSplitStreamBoundsInvalidSizeDiagnostic(t *testing.T) {
+	useTestSizes(t)
+
+	for _, tc := range []struct {
+		name string
+		fill string
+	}{
+		{name: "ascii", fill: "a"},
+		{name: "escaped", fill: "\x1b"},
+		{name: "multibyte", fill: "雪"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "section-" + strings.Repeat(tc.fill, 2048) + "-name-tail.sql"
+			size := "1" + strings.Repeat("b", 2048) + "-size-tail"
+			stream := "-- " + name + " " + size + "\n"
+
+			err := splitStream(strings.NewReader(stream), t.TempDir(), nil)
+			if !errors.Is(err, strconv.ErrSyntax) {
+				t.Fatal("splitStream() did not return a size syntax error")
+			}
+			message := err.Error()
+			if len(message) > 256 {
+				t.Fatalf("expected a short diagnostic; got %d bytes", len(message))
+			}
+
+			start := strings.IndexByte(message, '"')
+			if start < 0 {
+				t.Fatalf("missing quoted section name: %q", message)
+			}
+			quoted, err := strconv.QuotedPrefix(message[start:])
+			if err != nil {
+				t.Fatalf("invalid quoted section name: %q", message)
+			}
+			preview, err := strconv.Unquote(quoted)
+			if err != nil || !utf8.ValidString(preview) ||
+				!strings.HasPrefix(preview, "section-"+tc.fill) || !strings.HasPrefix(name, preview) {
+				t.Fatalf("expected a valid UTF-8 prefix of the section name; got %q", preview)
+			}
+			if tc.name == "escaped" && (!strings.Contains(quoted, `\x1b`) || strings.ContainsRune(message, '\x1b')) {
+				t.Errorf("expected the control character to appear only as an escape: %q", message)
+			}
+		})
+	}
+}
+
+func TestSplitStreamRejectsInvalidHeaderWithoutFlushingCurrentSection(t *testing.T) {
+	useTestSizes(t)
+
+	outputDir := t.TempDir()
+	stream := "-- finished.sql 10\nSELECT 1;\n" +
+		"-- active.sql 10\nSELECT 2;\n" +
+		"-- next.sql 12bytes\n"
+
+	err := splitStream(strings.NewReader(stream), outputDir, nil)
+	if !errors.Is(err, strconv.ErrSyntax) {
+		t.Errorf("splitStream() error = %v, want %v", err, strconv.ErrSyntax)
+	}
+	if got := listOutputFiles(t, outputDir); strings.Join(got, ",") != "active.sql,finished.sql" {
+		t.Fatalf("output files = %v, want active.sql and finished.sql", got)
+	}
+	if got := readOutputFile(t, outputDir, "finished.sql"); got != "SELECT 1;\n" {
+		t.Errorf("finished section = %q, want SELECT 1 followed by a newline", got)
+	}
+	if got := readOutputFile(t, outputDir, "active.sql"); got != "" {
+		t.Errorf("active section = %q, want no buffered content flushed", got)
+	}
+}
+
+func TestSplitStreamAcceptsSizeBoundariesAndSkipsOrdinaryComments(t *testing.T) {
+	stream := "-- ordinary comment before a section\n" +
+		"-- db..table.00000.sql 0 \t\n" +
+		"SELECT 1;\n-- ordinary comment inside a section\n-- offset -1\n-- offset +1\nSELECT 2;\n" +
+		"-- db.table.00001.sql 18446744073709551615\nSELECT 3;\n"
+
+	outputDir := runSplitStream(t, stream, nil)
+	if got := listOutputFiles(t, outputDir); strings.Join(got, ",") != "db..table.00000.sql,db.table.00001.sql" {
+		t.Fatalf("output files = %v, want both dotted basenames", got)
+	}
+	if got, want := readOutputFile(t, outputDir, "db..table.00000.sql"), "SELECT 1;\nSELECT 2;\n"; got != want {
+		t.Errorf("zero declared size section = %q, want %q", got, want)
+	}
+	if got, want := readOutputFile(t, outputDir, "db.table.00001.sql"), "SELECT 3;\n"; got != want {
+		t.Errorf("maximum declared size section = %q, want %q", got, want)
+	}
 }
 
 const testHeader = "# Started dump at: 2026-10-16 15:23:56\n[config]\nquote-character = BACKTICK\n\n[myloader_session_variables]\nSQL_MODE='NO_AUTO_VALUE_ON_ZERO' /*!40101\n"
