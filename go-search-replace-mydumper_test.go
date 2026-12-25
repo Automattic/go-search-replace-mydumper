@@ -301,16 +301,69 @@ func TestValidSectionName(t *testing.T) {
 	}
 }
 
-func TestSplitStreamRejectsDotSectionName(t *testing.T) {
+func TestSplitStreamRejectsInvalidSectionNamesWithoutOutput(t *testing.T) {
+	useTestSizes(t)
+
+	for _, tc := range []struct {
+		label string
+		name  string
+	}{
+		{label: "dot", name: "."},
+		{label: "nested name", name: "dir/file.sql"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			outputDir := t.TempDir()
+			stream := "-- " + tc.name + " 0\n"
+			err := splitStream(strings.NewReader(stream), outputDir, nil)
+			want := "invalid section name " + strconv.Quote(tc.name)
+			if err == nil || err.Error() != want {
+				t.Errorf("splitStream() error = %v, want %q", err, want)
+			}
+			if got := listOutputFiles(t, outputDir); len(got) != 0 {
+				t.Errorf("output files = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestSplitStreamBoundsInvalidNameDiagnostic(t *testing.T) {
 	useTestSizes(t)
 
 	outputDir := t.TempDir()
-	err := splitStream(strings.NewReader("-- . 0\n"), outputDir, nil)
-	if err == nil || err.Error() != `invalid section name "."` {
-		t.Errorf("splitStream() error = %v, want invalid section name", err)
-	}
+	// The 48-byte preview cutoff falls inside a three-byte rune.
+	const prefix = "section-x\x00雪"
+	name := prefix + strings.Repeat("雪", 2048) + ".sql"
+	stream := "-- " + name + " 0\n"
+
+	err := splitStream(strings.NewReader(stream), outputDir, nil)
 	if got := listOutputFiles(t, outputDir); len(got) != 0 {
 		t.Errorf("output files = %v, want none", got)
+	}
+
+	const diagnosticPrefix = "invalid section name "
+	if err == nil || !strings.HasPrefix(err.Error(), diagnosticPrefix) {
+		t.Fatal("splitStream() did not return an invalid section name diagnostic")
+	}
+	message := err.Error()
+	if len(message) > 256 {
+		t.Fatalf("expected a short diagnostic; got %d bytes", len(message))
+	}
+
+	detail := strings.TrimPrefix(message, diagnosticPrefix)
+	quoted, err := strconv.QuotedPrefix(detail)
+	if err != nil {
+		t.Fatalf("invalid quoted section name: %q", message)
+	}
+	if suffix := strings.TrimPrefix(detail, quoted); suffix != "..." {
+		t.Errorf("expected only a truncation marker after the quoted name; got %q", suffix)
+	}
+	if !strings.Contains(quoted, `\x00`) || strings.ContainsRune(message, '\x00') {
+		t.Errorf("expected NUL to appear only as an escape: %q", quoted)
+	}
+	preview, err := strconv.Unquote(quoted)
+	if err != nil || !utf8.ValidString(preview) ||
+		!strings.HasPrefix(preview, prefix) || !strings.HasPrefix(name, preview) {
+		t.Errorf("expected a quoted, valid UTF-8 prefix of the section name; got %q", quoted)
 	}
 }
 
