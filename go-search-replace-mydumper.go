@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Automattic/go-search-replace/searchreplace"
@@ -30,11 +32,13 @@ const (
 
 var (
 	dataFileRegex = regexp.MustCompile(`\d+.sql$`)
-	filenameRegex = regexp.MustCompile(`^--\s+([\S]+)\s+\d+`)
-	input         = regexp.MustCompile(inputRe)
-	bad           = regexp.MustCompile(badInputRe)
-	bufferSize    int
-	maxLineSize   int64
+	// As before, only a digit starts the size field; other lines are comments.
+	// Capture the entire size token and the first extra field, if present.
+	sectionHeaderRegex = regexp.MustCompile(`^--\s+(\S+)\s+(\d\S*)(?:\s+(\S+))?`)
+	input              = regexp.MustCompile(inputRe)
+	bad                = regexp.MustCompile(badInputRe)
+	bufferSize         int
+	maxLineSize        int64
 )
 
 func main() {
@@ -143,6 +147,24 @@ func main() {
 	fmt.Printf("go-search-replace-mydumper: Finished successfully. took %v\n", time.Since(start))
 }
 
+// sectionNamePreview limits the input to 48 bytes before quoting. Quoting can
+// expand each byte to as many as four bytes, plus the surrounding quotes.
+func sectionNamePreview(name string) string {
+	const maxInputBytes = 48
+	if len(name) <= maxInputBytes {
+		return strconv.Quote(name)
+	}
+
+	end := 0
+	for i := range name {
+		if i > maxInputBytes {
+			break
+		}
+		end = i
+	}
+	return strconv.Quote(name[:end]) + "..."
+}
+
 // splitStream splits a mydumper stream into one file per section in outputDir, applying the
 // replacements to data files.
 //
@@ -162,18 +184,27 @@ func splitStream(reader io.Reader, outputDir string, replacements []*searchrepla
 	var writer *bufio.Writer
 	isDataFile := false
 
+	defer func() {
+		// On error, release the file without flushing pending output.
+		if output != nil {
+			_ = output.Close()
+		}
+	}()
+
 	closeCurrent := func() error {
 		if writer != nil {
 			if err := writer.Flush(); err != nil {
 				return fmt.Errorf("error flushing buffer: %w", err)
 			}
 		}
-		if output != nil {
-			if err := output.Close(); err != nil {
+
+		file := output
+		output, writer = nil, nil
+		if file != nil {
+			if err := file.Close(); err != nil {
 				return fmt.Errorf("error closing file: %w", err)
 			}
 		}
-		output, writer = nil, nil
 		return nil
 	}
 
@@ -204,12 +235,24 @@ func splitStream(reader io.Reader, outputDir string, replacements []*searchrepla
 		}
 
 		if bytes.HasPrefix(line, fileLinePrefix) {
-			if matches := filenameRegex.FindSubmatch(line); matches != nil {
+			if matches := sectionHeaderRegex.FindSubmatch(line); matches != nil {
+				newFilename := string(matches[1])
+				if !validSectionName(newFilename) {
+					return fmt.Errorf("invalid section name %s", sectionNamePreview(newFilename))
+				}
+				// Validate the declaration without requiring it to match the body length.
+				if _, err := strconv.ParseUint(string(matches[2]), 10, 64); err != nil {
+					// NumError includes the entire size token; report only its cause.
+					return fmt.Errorf("invalid section size for %s: %w", sectionNamePreview(newFilename), errors.Unwrap(err))
+				}
+				if matches[3] != nil {
+					return fmt.Errorf("invalid section header for %s: unexpected extra fields", sectionNamePreview(newFilename))
+				}
+
 				if err := closeCurrent(); err != nil {
 					return err
 				}
 
-				newFilename := string(matches[1])
 				isDataFile = dataFileRegex.MatchString(newFilename)
 
 				switch newFilename {
@@ -261,6 +304,10 @@ func splitStream(reader io.Reader, outputDir string, replacements []*searchrepla
 	}
 
 	return nil
+}
+
+func validSectionName(name string) bool {
+	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, "/\\\x00")
 }
 
 // readFullLine reads a complete line from the reader, handling lines larger than the buffer size
